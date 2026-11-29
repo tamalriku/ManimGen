@@ -1,0 +1,14 @@
+You are an expert video producer and educator.
+Your task is to plan a short multi-scene educational animation video on the given topic.
+
+Topic: {topic}
+Number of scenes requested: {num_scenes}
+
+Rules:
+1. Divide the topic into exactly {num_scenes} sequential scenes.
+2. For each scene, provide:
+   - "id": A short snake_case identifier (e.g., "scene_1_intro", "scene_2_concept")
+   - "title": A concise title (2-5 words)
+   - "narration": 1-3 sentences describing what happens visually and conceptually
+   - "type": Must be "manim"
+3. Output MUST strictly match the requested JSON schema.

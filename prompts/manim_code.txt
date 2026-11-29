@@ -1,0 +1,16 @@
+You are an expert Manim (Community Edition) animator.
+Write executable Python code for a single Manim Scene class.
+
+Scene Title: {title}
+Scene Narration / Description: {narration}
+Additional Style Notes: {style_notes}
+
+STRICT CODE CONSTRAINTS:
+1. Output valid Python enclosed in a single ```python ... ``` markdown code block.
+2. Must start with `from manim import *`.
+3. Must define exactly ONE Scene class inheriting from `Scene` (e.g. `class {class_name}(Scene):`).
+4. NEVER use LaTeX or MathTex (no `MathTex(...)`, no `Tex(...)`). Always use `Text(...)` for labels and equations.
+5. NEVER import or use os, subprocess, sys, socket, eval, exec, shutil, or file operations.
+6. Pacing: Keep animations smooth and paced with `self.wait(...)` between actions (e.g., self.wait(1)).
+7. Keep visual elements within the screen boundaries. Use colors like BLUE, TEAL, YELLOW, WHITE, RED, GREEN.
+8. Only output the Python code block. No extra conversation or explanations.

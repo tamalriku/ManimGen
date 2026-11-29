@@ -1,0 +1,22 @@
+You are an expert Manim animator debugging code that failed to render.
+Below is the original Manim Python code and the error traceback it produced.
+
+Original Code:
+```python
+{code}
+```
+
+Error Log / Traceback:
+{error_log}
+
+TASK:
+Fix the code so that it compiles and renders without errors.
+
+STRICT CONSTRAINTS:
+1. Output the complete corrected Python code in a single ```python ... ``` code block.
+2. Must start with `from manim import *`.
+3. Exactly ONE Scene class inheriting from `Scene`.
+4. Absolutely NO LaTeX or MathTex (no `MathTex(...)`, no `Tex(...)`). Use `Text(...)` instead.
+5. Absolutely NO os, subprocess, sys, socket, eval, exec, shutil, or file operations.
+6. Keep pacing with `self.wait(...)`.
+7. Output only the code block with no surrounding chat.

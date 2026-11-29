@@ -5,3 +5,4 @@ numpy>=1.24.0
 imageio-ffmpeg
 pydantic>=2.0.0
 pytest>=7.0.0
+openai>=1.0.0
