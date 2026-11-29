@@ -12,3 +12,4 @@ Rules:
    - "narration": 1-3 sentences describing what happens visually and conceptually
    - "type": Must be "manim"
 3. Output MUST strictly match the requested JSON schema.
+4. "type": Can be either "manim" (for math, geometric transforms, equations) or "hyperframes" (for UI cards, typography, motion graphics, intro/outro cards).

@@ -1,13 +1,24 @@
-"""Orchestration pipeline: topic -> plan -> write code -> denylist -> render -> repair -> project.json"""
+"""Orchestration pipeline: topic -> plan -> write code -> denylist -> render -> repair -> project.json (Manim & HyperFrames)"""
 
 import time
 from typing import Any, Callable
 from openai import OpenAI
 
-from core.llm import LLMSettings, PlannedScene, VideoPlan, load_llm_settings, plan, repair, write_scene_code
+from core.config import RESOLUTION_MAP
+from core.llm import (
+    LLMSettings,
+    PlannedScene,
+    VideoPlan,
+    load_llm_settings,
+    plan,
+    repair,
+    write_hf_scene,
+    write_scene_code,
+)
 from core.media_utils import get_video_duration
 from core.parser import extract_scenes
 from core.project import Clip, Project, RenderSettings, SceneItem, load_project
+from core.render_hyperframes import HyperFramesError, render_hyperframes_clip
 from core.render_manim import RenderError, render_manim_clip
 from core.security import check_denylist
 
@@ -29,15 +40,7 @@ def generate_video_project(
     max_repair_retries: int = 3,
 ) -> tuple[Project, dict[str, str]]:
     """
-    Orchestrate full video generation:
-    1. Plan scenes with LLM
-    2. For each scene:
-       - Generate Manim Python code
-       - Soft-guard denylist check
-       - Render via render_manim_clip
-       - On failure, repair loop (max 3 retries)
-    3. Update project.json with all clips and scene metadata
-    Returns: (Project, dict of {scene_id: python_code})
+    Orchestrate full video generation for Manim and HyperFrames scenes.
     """
     pid = project_id if project_id and project_id.strip() else f"gen_{int(time.time())}"
     llm_conf = settings or load_llm_settings()
@@ -48,6 +51,10 @@ def generate_video_project(
         "bg_mode": "Solid Color",
         "solid_color": "#000000",
     }
+
+    aspect = r_settings.get("aspect_ratio", "16:9")
+    res = r_settings.get("resolution", "720p")
+    width, height = RESOLUTION_MAP.get(aspect, {}).get(res, (1280, 720))
 
     def _log(msg: str):
         if log_callback:
@@ -69,7 +76,7 @@ def generate_video_project(
 
     _log(f"📋 Generated plan with {len(video_plan.scenes)} scene(s):")
     for idx, sc in enumerate(video_plan.scenes, 1):
-        _log(f"   Scene {idx} [{sc.id}]: {sc.title} — {sc.narration}")
+        _log(f"   Scene {idx} [{sc.id}] ({sc.type}): {sc.title} — {sc.narration}")
 
     proj = load_project(pid)
     proj.name = f"Generated: {topic[:30]}"
@@ -83,76 +90,105 @@ def generate_video_project(
     total_scenes = len(video_plan.scenes)
     for i, scene in enumerate(video_plan.scenes):
         base_progress = 0.1 + (i / total_scenes) * 0.85
-        _prog(base_progress, f"Scene {i+1}/{total_scenes}: Generating code for '{scene.title}'...")
-        _log(f"\n🎬 Processing Scene {i+1}/{total_scenes}: '{scene.title}' ({scene.id})")
+        _prog(base_progress, f"Scene {i+1}/{total_scenes}: Generating {scene.type} for '{scene.title}'...")
+        _log(f"\n🎬 Processing Scene {i+1}/{total_scenes}: '{scene.title}' ({scene.id}) [{scene.type.upper()}]")
 
-        # Step 2: Write Scene Code
-        try:
-            code = write_scene_code(scene, settings=llm_conf, client=client)
-        except Exception as e:
-            _log(f"❌ Code generation failed for scene '{scene.id}': {e}")
-            raise GenerationError(f"Failed to generate code for {scene.id}: {e}")
-
-        # Render & Repair loop
-        render_success = False
-        clip_path = ""
-        scene_name = ""
-        retries = 0
-
-        while not render_success and retries <= max_repair_retries:
-            # 1. Denylist check
-            denied = check_denylist(code)
-            if denied:
-                error_msg = f"Denylist check failed: prohibited patterns {', '.join(denied)}"
-                _log(f"⚠️ Attempt {retries+1}: {error_msg}")
-                if retries >= max_repair_retries:
-                    raise GenerationError(f"Scene {scene.id} failed denylist check after {max_repair_retries} retries: {error_msg}")
-                retries += 1
-                _log(f"🔄 Requesting repair (attempt {retries}/{max_repair_retries})...")
-                code = repair(code, error_msg, settings=llm_conf, client=client)
-                continue
-
-            # 2. Extract scene class
-            detected_classes = extract_scenes(code)
-            if not detected_classes:
-                error_msg = "No Scene class inheriting from Scene found in generated code."
-                _log(f"⚠️ Attempt {retries+1}: {error_msg}")
-                if retries >= max_repair_retries:
-                    raise GenerationError(f"Scene {scene.id} contains no valid Scene class after {max_repair_retries} retries.")
-                retries += 1
-                _log(f"🔄 Requesting repair (attempt {retries}/{max_repair_retries})...")
-                code = repair(code, error_msg, settings=llm_conf, client=client)
-                continue
-
-            scene_name = detected_classes[0]
-
-            # 3. Render scene
-            _log(f"⚙️ Rendering scene class '{scene_name}' (attempt {retries+1})...")
+        # Step 2: Code Generation & Rendering per type
+        if scene.type == "hyperframes":
+            # HyperFrames Scene
             try:
-                clip_path, log_out, is_cached = render_manim_clip(
-                    code=code,
-                    scene_name=scene_name,
-                    settings=r_settings,
-                    project_id=pid,
-                )
-                render_success = True
-                _log(f"✅ Scene '{scene_name}' rendered successfully: {clip_path}")
-            except RenderError as re_err:
-                error_msg = str(re_err)
-                _log(f"❌ Render failed on attempt {retries+1}:\n{error_msg[-600:]}")
-                if retries >= max_repair_retries:
-                    raise GenerationError(f"Scene {scene.id} failed rendering after {max_repair_retries} repair attempts:\n{error_msg}")
-                retries += 1
-                _log(f"🔄 Requesting LLM code repair (attempt {retries}/{max_repair_retries})...")
-                code = repair(code, error_msg, settings=llm_conf, client=client)
+                code = write_hf_scene(scene, duration=4.0, width=width, height=height, settings=llm_conf, client=client)
+            except Exception as e:
+                _log(f"❌ HyperFrames code generation failed for scene '{scene.id}': {e}")
+                raise GenerationError(f"Failed to generate HyperFrames code for {scene.id}: {e}")
+
+            render_success = False
+            clip_path = ""
+            retries = 0
+
+            while not render_success and retries <= max_repair_retries:
+                _log(f"⚙️ Rendering HyperFrames HTML clip (attempt {retries+1})...")
+                try:
+                    clip_path, log_out, is_cached = render_hyperframes_clip(
+                        html=code,
+                        settings=r_settings,
+                        project_id=pid,
+                    )
+                    render_success = True
+                    _log(f"✅ HyperFrames scene rendered successfully: {clip_path}")
+                except HyperFramesError as hfe:
+                    error_msg = str(hfe)
+                    _log(f"❌ HyperFrames render/lint failed on attempt {retries+1}:\n{error_msg[-600:]}")
+                    if retries >= max_repair_retries:
+                        raise GenerationError(f"Scene {scene.id} failed HyperFrames rendering after {max_repair_retries} attempts:\n{error_msg}")
+                    retries += 1
+                    _log(f"🔄 Requesting LLM HTML repair (attempt {retries}/{max_repair_retries})...")
+                    code = repair(code, error_msg, settings=llm_conf, client=client)
+
+            scene_name = scene.id
+        else:
+            # Manim Scene
+            try:
+                code = write_scene_code(scene, settings=llm_conf, client=client)
+            except Exception as e:
+                _log(f"❌ Code generation failed for scene '{scene.id}': {e}")
+                raise GenerationError(f"Failed to generate code for {scene.id}: {e}")
+
+            render_success = False
+            clip_path = ""
+            scene_name = ""
+            retries = 0
+
+            while not render_success and retries <= max_repair_retries:
+                denied = check_denylist(code)
+                if denied:
+                    error_msg = f"Denylist check failed: prohibited patterns {', '.join(denied)}"
+                    _log(f"⚠️ Attempt {retries+1}: {error_msg}")
+                    if retries >= max_repair_retries:
+                        raise GenerationError(f"Scene {scene.id} failed denylist check after {max_repair_retries} retries: {error_msg}")
+                    retries += 1
+                    _log(f"🔄 Requesting repair (attempt {retries}/{max_repair_retries})...")
+                    code = repair(code, error_msg, settings=llm_conf, client=client)
+                    continue
+
+                detected_classes = extract_scenes(code)
+                if not detected_classes:
+                    error_msg = "No Scene class inheriting from Scene found in generated code."
+                    _log(f"⚠️ Attempt {retries+1}: {error_msg}")
+                    if retries >= max_repair_retries:
+                        raise GenerationError(f"Scene {scene.id} contains no valid Scene class after {max_repair_retries} retries.")
+                    retries += 1
+                    _log(f"🔄 Requesting repair (attempt {retries}/{max_repair_retries})...")
+                    code = repair(code, error_msg, settings=llm_conf, client=client)
+                    continue
+
+                scene_name = detected_classes[0]
+
+                _log(f"⚙️ Rendering scene class '{scene_name}' (attempt {retries+1})...")
+                try:
+                    clip_path, log_out, is_cached = render_manim_clip(
+                        code=code,
+                        scene_name=scene_name,
+                        settings=r_settings,
+                        project_id=pid,
+                    )
+                    render_success = True
+                    _log(f"✅ Scene '{scene_name}' rendered successfully: {clip_path}")
+                except RenderError as re_err:
+                    error_msg = str(re_err)
+                    _log(f"❌ Render failed on attempt {retries+1}:\n{error_msg[-600:]}")
+                    if retries >= max_repair_retries:
+                        raise GenerationError(f"Scene {scene.id} failed rendering after {max_repair_retries} repair attempts:\n{error_msg}")
+                    retries += 1
+                    _log(f"🔄 Requesting LLM code repair (attempt {retries}/{max_repair_retries})...")
+                    code = repair(code, error_msg, settings=llm_conf, client=client)
 
         duration = get_video_duration(clip_path)
         scene_codes[scene.id] = code
 
-        # Add to project model
         new_clip = Clip(
             id=f"clip_{scene.id}",
-            type="manim",
+            type=scene.type,
             track=0,
             start=current_time,
             duration=duration,

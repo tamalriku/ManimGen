@@ -22,7 +22,7 @@ class PlannedScene(BaseModel):
     id: str = Field(description="Unique scene identifier like scene_1_intro")
     title: str = Field(description="Short concise scene title")
     narration: str = Field(description="Description and narration for what happens visually")
-    type: Literal["manim"] = "manim"
+    type: Literal["manim", "hyperframes"] = "manim"
 
 
 class VideoPlan(BaseModel):
@@ -82,6 +82,61 @@ def load_prompt_template(filename: str) -> str:
         with open(path, "r", encoding="utf-8") as f:
             return f.read()
     raise FileNotFoundError(f"Prompt file not found at {path}")
+
+
+def extract_html_code(text: str) -> str:
+    """Extract HTML code from markdown fences ```html ... ``` or raw text."""
+    pattern = r"```(?:html)?\s*([\s\S]*?)```"
+    matches = re.findall(pattern, text, re.IGNORECASE)
+    if matches:
+        for m in matches:
+            code = m.strip()
+            if "<html" in code or "<div" in code or "data-composition-id" in code:
+                return code
+        return matches[0].strip()
+    return text.strip()
+
+
+def write_hf_scene(
+    scene: PlannedScene,
+    duration: float = 4.0,
+    width: int = 1280,
+    height: int = 720,
+    settings: LLMSettings | None = None,
+    client: OpenAI | None = None,
+) -> str:
+    """
+    Generate self-contained HyperFrames HTML code for a scene.
+    """
+    s = settings or load_llm_settings()
+    c = client or get_llm_client(s)
+
+    template = load_prompt_template("hyperframes_code.txt")
+    prompt = template.format(
+        title=scene.title,
+        narration=scene.narration,
+        duration=duration,
+        width=width,
+        height=height,
+    )
+
+    try:
+        response = c.chat.completions.create(
+            model=s.model,
+            messages=[
+                {"role": "system", "content": "You are an expert HyperFrames web motion designer. Output only valid HTML inside a ```html ``` block."},
+                {"role": "user", "content": prompt},
+            ],
+            temperature=s.temperature,
+            max_tokens=s.max_tokens,
+        )
+        content = response.choices[0].message.content or ""
+        return extract_html_code(content)
+    except Exception as e:
+        err_str = str(e)
+        if "Connection refused" in err_str or "ConnectError" in err_str:
+            raise ConnectionError(f"LM Studio server is not running at {s.base_url}.")
+        raise RuntimeError(f"HyperFrames code generation failed for {scene.id}: {e}")
 
 
 def extract_python_code(text: str) -> str:

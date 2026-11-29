@@ -1,8 +1,8 @@
 """
-Manim Render Studio — A local desktop Manim animation renderer & compositor.
+Manim Render Studio — A local desktop Manim & HyperFrames video creator and compositor.
 
-Run locally on your Windows PC to render Manim scenes, compose multi-track
-timeline projects, and generate scenes with local LLMs (LM Studio).
+Run locally on your Windows PC to render Manim scenes, HyperFrames web motion clips,
+compose multi-track timeline projects, and generate scenes with local LLMs (LM Studio).
 """
 
 import json
@@ -16,16 +16,53 @@ from core.llm import LLMSettings, load_llm_settings, save_llm_settings, test_con
 from core.media_utils import get_video_duration
 from core.parser import extract_scenes
 from core.project import (
+    Clip,
     Project,
     load_project,
     load_project_from_file,
     update_single_scene_project,
 )
+from core.render_hyperframes import (
+    HyperFramesError,
+    check_hyperframes_prerequisites,
+    render_hyperframes_clip,
+)
 from core.render_manim import RenderError, render_manim_clip
+
+DEFAULT_HF_HTML = """<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/gsap/3.12.5/gsap.min.js"></script>
+  <style>
+    body, html { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; background: transparent; font-family: 'Inter', sans-serif; }
+    #root { position: relative; width: 1280px; height: 720px; display: flex; align-items: center; justify-content: center; }
+    .card { background: rgba(15, 23, 42, 0.85); border: 2px solid #38bdf8; border-radius: 20px; padding: 40px 60px; text-align: center; box-shadow: 0 20px 40px rgba(0,0,0,0.5); }
+    h1 { color: #f8fafc; font-size: 52px; margin: 0 0 16px 0; font-weight: 800; letter-spacing: -1px; }
+    p { color: #94a3b8; font-size: 24px; margin: 0; }
+  </style>
+</head>
+<body>
+  <div id="root" data-composition-id="main" data-start="0" data-duration="4" data-width="1280" data-height="720">
+    <div id="card" class="clip" data-start="0.3" data-duration="3.5">
+      <div class="card">
+        <h1>HyperFrames Motion</h1>
+        <p>HTML & CSS rendered into high-fps video overlays</p>
+      </div>
+    </div>
+  </div>
+  <script>
+    const tl = gsap.timeline({ paused: true });
+    tl.fromTo("#card", { opacity: 0, scale: 0.8, y: 50 }, { opacity: 1, scale: 1, y: 0, duration: 1.0, ease: "back.out(1.7)" }, 0.3);
+    window.__timelines = window.__timelines || {};
+    window.__timelines["main"] = tl;
+  </script>
+</body>
+</html>
+"""
 
 
 def update_scene_dropdown(code: str):
-    """Update dropdown choices based on parsed scenes in the code."""
     scenes = extract_scenes(code)
     if not scenes:
         return gr.update(choices=[], value=None)
@@ -34,7 +71,6 @@ def update_scene_dropdown(code: str):
 
 
 def handle_file_upload(file_path):
-    """Read uploaded .py file and populate the code editor."""
     if file_path is None:
         return gr.update()
     path = file_path if isinstance(file_path, str) else file_path.name
@@ -44,7 +80,6 @@ def handle_file_upload(file_path):
 
 
 def toggle_bg_options(bg_mode):
-    """Show/hide background-specific options."""
     if bg_mode == "Solid Color":
         return gr.update(visible=True), gr.update(visible=False), gr.update(visible=False), gr.update(visible=False)
     elif bg_mode == "Gradient":
@@ -67,7 +102,6 @@ def on_render_click(
     project_id: str,
     progress=gr.Progress(),
 ):
-    """Gradio handler: builds settings, calls render_manim_clip, and updates project.json."""
     settings = {
         "aspect_ratio": aspect_ratio,
         "resolution": resolution,
@@ -94,7 +128,6 @@ def on_render_click(
         )
         duration = get_video_duration(clip_path)
 
-        # Single-scene project synchronization
         proj = update_single_scene_project(
             clip_path=clip_path,
             duration=duration,
@@ -121,8 +154,65 @@ def on_render_click(
         return None, None, gr.update(), None, f"Unexpected error: {e}"
 
 
+def on_render_hf_click(
+    html: str,
+    aspect_ratio: str,
+    resolution: str,
+    bg_mode: str,
+    fps: str,
+    project_id: str,
+    progress=gr.Progress(),
+):
+    """Render HyperFrames HTML directly from the UI."""
+    settings = {
+        "aspect_ratio": aspect_ratio,
+        "resolution": resolution,
+        "bg_mode": bg_mode,
+        "fps": int(fps),
+    }
+    pid = project_id.strip() if project_id and project_id.strip() else "default"
+
+    def _ui_progress(ratio: float, desc: str):
+        progress(ratio, desc=desc)
+
+    try:
+        clip_path, log_output, is_cached = render_hyperframes_clip(
+            html=html,
+            settings=settings,
+            project_id=pid,
+            progress_callback=_ui_progress,
+        )
+        duration = get_video_duration(clip_path)
+
+        # Update project model with this HyperFrames clip
+        proj = load_project(pid)
+        hf_clip = Clip(
+            id=f"clip_hf_{int(duration)}s",
+            type="hyperframes",
+            track=0,
+            start=0.0,
+            duration=duration,
+            source=clip_path,
+            params={"html": html},
+        )
+        proj.clips = [hf_clip]
+        proj.save()
+
+        status_msg = "⚡ (Loaded instantly from cache)" if is_cached else "✨ (Rendered successfully)"
+        final_log = (
+            f"{status_msg}\n"
+            f"HyperFrames clip: {clip_path}\n"
+            f"Duration: {duration:.2f}s\n\n"
+            f"{log_output}"
+        )
+        return clip_path, clip_path, proj.model_dump_json(indent=2), final_log
+    except HyperFramesError as hfe:
+        return None, None, gr.update(), str(hfe)
+    except Exception as e:
+        return None, None, gr.update(), f"Unexpected error: {e}"
+
+
 def on_compose_click(project_json_text: str, project_id: str, progress=gr.Progress()):
-    """Compose the project into a final video."""
     pid = project_id.strip() if project_id and project_id.strip() else "default"
 
     def _ui_progress(ratio: float, desc: str):
@@ -146,7 +236,6 @@ def on_compose_click(project_json_text: str, project_id: str, progress=gr.Progre
 
 
 def on_export_project(project_id: str):
-    """Export project.json file path for download."""
     pid = project_id.strip() if project_id and project_id.strip() else "default"
     proj = load_project(pid)
     path = proj.save()
@@ -154,7 +243,6 @@ def on_export_project(project_id: str):
 
 
 def on_import_project(file_obj):
-    """Import and load a project.json file."""
     if file_obj is None:
         return gr.update(), gr.update(), "No file uploaded."
     path = file_obj if isinstance(file_obj, str) else file_obj.name
@@ -166,21 +254,16 @@ def on_import_project(file_obj):
         return gr.update(), gr.update(), f"Import failed: {e}"
 
 
-# --- LLM Settings and Generation Event Handlers ---
-
 def on_test_llm_connection(base_url: str, model: str):
-    """Test LM Studio connection and update available models."""
     settings = LLMSettings(base_url=base_url, model=model)
     success, msg, models = test_connection(settings)
     if models:
-        # If current model not in list, pick first available
         chosen = model if model in models else models[0]
         return msg, gr.update(choices=models, value=chosen)
     return msg, gr.update(choices=[model] if model else [], value=model)
 
 
 def on_save_llm_settings(base_url: str, model: str, temperature: float, max_tokens: int):
-    """Save user-configured LLM parameters to llm_settings.json."""
     settings = LLMSettings(
         base_url=base_url,
         model=model,
@@ -205,7 +288,6 @@ def on_generate_click(
     fps: str,
     progress=gr.Progress(),
 ):
-    """Run full automated generation from prompt topic."""
     if not topic or not topic.strip():
         return None, None, gr.update(), "Error: Topic cannot be empty.", "", gr.update()
 
@@ -238,21 +320,18 @@ def on_generate_click(
             progress_callback=_ui_progress,
         )
 
-        # Automatically compose the generated scenes into one video
         _ui_log("\n🎬 Composing all generated scenes into final video...")
         composed_path = compose_project(proj, progress_callback=_ui_progress)
         _ui_log(f"✅ Composition complete: {composed_path}")
 
-        # Choose the first generated scene code to populate the editor for instant tweaking
         first_code = list(scene_codes.values())[0] if scene_codes else DEFAULT_CODE
         scenes_list = extract_scenes(first_code)
         selected_scene = scenes_list[0] if scenes_list else None
 
-        # Build status overview markdown
         status_md = f"### ✅ Generation Finished ({len(proj.clips)} scenes)\n"
         for clip in proj.clips:
             sc_title = clip.params.get("scene_name", clip.id)
-            status_md += f"- **{sc_title}**: `{clip.duration:.2f}s` (`{os.path.basename(clip.source)}`)\n"
+            status_md += f"- **{sc_title}** [{clip.type.upper()}]: `{clip.duration:.2f}s` (`{os.path.basename(clip.source)}`)\n"
 
         return (
             composed_path,
@@ -270,7 +349,6 @@ def on_generate_click(
 
 
 CUSTOM_CSS = """
-/* Cap code input container height and enable internal scrolling */
 .gr-code {
     max-height: 440px !important;
     overflow-y: auto !important;
@@ -283,14 +361,17 @@ CUSTOM_CSS = """
 initial_llm_settings = load_llm_settings()
 
 with gr.Blocks(title="Manim Render Studio", css=CUSTOM_CSS) as demo:
-    gr.Markdown("# 🎬 Manim Render Studio\nRender mathematical animations, compose multi-track timelines, and generate scenes with local LLMs (LM Studio)!")
-    gr.Markdown("*Local desktop execution • Zero timeouts • LM Studio AI Generation • Multi-track compositor*")
+    gr.Markdown("# 🎬 Manim & HyperFrames Render Studio\nRender mathematical animations, HyperFrames web motion clips, compose multi-track timelines, and generate scenes with local LLMs!")
+
+    # Startup Prerequisite Check Banner
+    hf_ok, hf_msg = check_hyperframes_prerequisites()
+    if not hf_ok:
+        gr.Markdown(f"> [!WARNING]\n> **HyperFrames System Check**: {hf_msg}")
 
     with gr.Tabs():
-        # TAB 1: Studio & Code Editor (Classic Workflow)
-        with gr.Tab("🎬 Studio & Editor"):
+        # TAB 1: Manim Studio & Code Editor
+        with gr.Tab("🎬 Manim Studio"):
             with gr.Row():
-                # LEFT COLUMN: Code Input & Controls
                 with gr.Column(scale=1):
                     with gr.Row():
                         project_id_input = gr.Textbox(
@@ -304,7 +385,7 @@ with gr.Blocks(title="Manim Render Studio", css=CUSTOM_CSS) as demo:
                     code_input = gr.Code(
                         value=DEFAULT_CODE,
                         language="python",
-                        label="Manim Code",
+                        label="Manim Python Code",
                         lines=16,
                         max_lines=18,
                     )
@@ -317,12 +398,9 @@ with gr.Blocks(title="Manim Render Studio", css=CUSTOM_CSS) as demo:
                             interactive=True,
                             scale=2,
                         )
-                        render_btn = gr.Button("🚀 Render Video", variant="primary", scale=1)
+                        render_btn = gr.Button("🚀 Render Manim Video", variant="primary", scale=1)
 
-                    file_upload = gr.File(
-                        label="Or Upload .py File",
-                        file_types=[".py"],
-                    )
+                    file_upload = gr.File(label="Or Upload .py File", file_types=[".py"])
 
                     with gr.Accordion("⚙️ Render Settings", open=True):
                         with gr.Row():
@@ -358,7 +436,6 @@ with gr.Blocks(title="Manim Render Studio", css=CUSTOM_CSS) as demo:
                             visible=False,
                         )
 
-                # RIGHT COLUMN: Output & Composition
                 with gr.Column(scale=1):
                     with gr.Tabs():
                         with gr.Tab("🎬 Render Preview"):
@@ -384,14 +461,33 @@ with gr.Blocks(title="Manim Render Studio", css=CUSTOM_CSS) as demo:
                     with gr.Accordion("📋 System & Render Log", open=False):
                         log_out = gr.Textbox(label="Console Output", lines=10, max_lines=20, interactive=False)
 
-        # TAB 2: AI Scene Generator (LM Studio Integration)
+        # TAB 2: HyperFrames HTML Studio
+        with gr.Tab("⚡ HyperFrames Studio"):
+            with gr.Row():
+                with gr.Column(scale=1):
+                    gr.Markdown("### 🌐 HTML-to-Video Motion Studio\nWrite self-contained animated HTML & CSS driven by GSAP timelines.")
+                    hf_html_input = gr.Code(
+                        value=DEFAULT_HF_HTML,
+                        language="html",
+                        label="HyperFrames HTML Code",
+                        lines=18,
+                        max_lines=22,
+                    )
+                    render_hf_btn = gr.Button("🚀 Render HyperFrames Clip", variant="primary")
+
+                with gr.Column(scale=1):
+                    hf_video_out = gr.Video(label="HyperFrames Clip Preview", interactive=False)
+                    hf_file_out = gr.File(label="📥 Download Clip", interactive=False)
+                    hf_log_out = gr.Textbox(label="HyperFrames Log", lines=8, max_lines=14, interactive=False)
+
+        # TAB 3: AI Multi-Scene Generator
         with gr.Tab("✨ AI Scene Generator"):
             with gr.Row():
                 with gr.Column(scale=1):
-                    gr.Markdown("### 🧠 Generate Video from Topic\nPowered by your local LLM in LM Studio.")
+                    gr.Markdown("### 🧠 Generate Multi-Scene Video from Topic\nMixed Manim math scenes and HyperFrames motion graphics.")
                     gen_topic = gr.Textbox(
                         label="Video Topic or Prompt",
-                        placeholder="e.g. How Fourier Transform works or Visualizing Binary Search",
+                        placeholder="e.g. Explaining Gradient Descent with intro card and mathematical descent path",
                         lines=3,
                     )
                     with gr.Row():
@@ -420,7 +516,7 @@ with gr.Blocks(title="Manim Render Studio", css=CUSTOM_CSS) as demo:
                         interactive=False,
                     )
 
-        # TAB 3: LLM Settings (LM Studio Config)
+        # TAB 4: LLM Settings
         with gr.Tab("⚙️ LLM Settings"):
             gr.Markdown("### 🔌 LM Studio Server Configuration")
             with gr.Row():
@@ -460,7 +556,7 @@ with gr.Blocks(title="Manim Render Studio", css=CUSTOM_CSS) as demo:
     # EVENT BINDING
     # ---------------------------------------------------------------------
 
-    # Studio Events
+    # Manim Studio Events
     file_upload.upload(fn=handle_file_upload, inputs=file_upload, outputs=code_input)
     code_input.change(fn=update_scene_dropdown, inputs=code_input, outputs=scene_dropdown)
     bg_mode.change(
@@ -490,6 +586,13 @@ with gr.Blocks(title="Manim Render Studio", css=CUSTOM_CSS) as demo:
         fn=on_import_project,
         inputs=[import_file_upload],
         outputs=[project_id_input, project_json_view, log_out],
+    )
+
+    # HyperFrames Studio Events
+    render_hf_btn.click(
+        fn=on_render_hf_click,
+        inputs=[hf_html_input, aspect_ratio, resolution, bg_mode, fps, project_id_input],
+        outputs=[hf_video_out, hf_file_out, project_json_view, hf_log_out],
     )
 
     # LLM Settings Events
